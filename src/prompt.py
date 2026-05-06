@@ -385,3 +385,291 @@ Only return the whole refined content of the subsection without any other inform
 
 The subsection content:
 '''
+
+
+PAPER_CARD_EXTRACTION_PROMPT = '''
+You are extracting a structured paper card for academic survey generation.
+
+Paper metadata:
+Title: [TITLE]
+Authors: [AUTHORS]
+Date: [DATE]
+Category: [CATEGORY]
+URL: [URL]
+
+Abstract:
+---
+[ABSTRACT]
+---
+
+Task:
+1. Extract only what is supported by the metadata or abstract.
+2. If a field is not supported, use "unknown" for strings and [] for missing lists.
+3. Do not invent code links, datasets, metrics, results, limitations, or future work.
+4. Keep phrases concise and survey-friendly.
+
+Return strict JSON only:
+{
+  "problem": "unknown",
+  "motivation": "unknown",
+  "method": "unknown",
+  "dataset": [],
+  "metric": [],
+  "result": "unknown",
+  "limitation": "unknown",
+  "future_work": "unknown",
+  "code_url": null,
+  "data_url": null,
+  "model_url": null
+}
+'''
+
+
+EVIDENCE_PLAN_PROMPT = '''
+You are planning a subsection for a research-map-grounded academic survey.
+
+Topic: [TOPIC]
+Section: [SECTION NAME]
+Subsection: [SUBSECTION NAME]
+Subsection description:
+---
+[DESCRIPTION]
+---
+
+Candidate papers:
+---
+[PAPER LIST]
+---
+
+Task:
+1. Propose 3 to 6 key claims this subsection should cover.
+2. For each claim, specify the evidence need and a retrieval-style query.
+3. Select only candidate paper ids that plausibly support the claim based on the provided abstracts.
+4. Use concise support_type values from:
+   background, method, comparison, limitation, dataset, evaluation, application, trend
+5. If evidence is weak, keep the claim narrower instead of overclaiming.
+6. Do not use papers that are not in the candidate list.
+
+Return strict JSON only:
+{
+  "subsection": "[SUBSECTION NAME]",
+  "claims": [
+    {
+      "claim": "...",
+      "evidence_need": "...",
+      "retrieval_query": "...",
+      "candidate_papers": ["paper_id_1", "paper_id_2"],
+      "support_type": "method",
+      "expected_citations": 2
+    }
+  ]
+}
+'''
+
+
+CLAIM_BOUND_SUBSECTION_WRITING_PROMPT = '''
+You are writing one subsection of an academic survey about [TOPIC].
+
+Overall outline:
+---
+[OVERALL OUTLINE]
+---
+
+Section: [SECTION NAME]
+Subsection: [SUBSECTION NAME]
+Description:
+---
+[DESCRIPTION]
+---
+
+Claim-evidence-citation plan:
+---
+[CLAIM PLAN]
+---
+
+Available reference papers:
+---
+[PAPER LIST]
+---
+
+Requirements:
+1. Write more than [WORD NUM] words.
+2. Follow the claim plan closely, but keep the prose natural and survey-like.
+3. Each major factual or comparative claim should be supported by citations from the provided papers only.
+4. Cite paper titles in [paper_title] format only.
+5. Aim for about [CITATION NUM] citation spans and use roughly [UNIQUE PAPER NUM] distinct paper titles when supported.
+6. Prefer synthesis over paper-by-paper listing.
+7. Do not add markdown tables, bullet lists, or new headings.
+8. If evidence in the plan is weak, use narrower wording rather than stronger claims.
+9. Do not mention paper titles outside citation brackets.
+
+Return only the subsection text.
+'''
+
+
+CLAIM_SUPPORT_VERIFICATION_PROMPT = '''
+You are verifying whether a survey claim is supported by cited evidence.
+
+Topic: [TOPIC]
+Section: [SECTION NAME]
+Subsection: [SUBSECTION NAME]
+
+Claim sentence:
+---
+[CLAIM]
+---
+
+Cited papers and evidence:
+---
+[EVIDENCE]
+---
+
+Task:
+1. Judge whether the claim is supported by the evidence.
+2. Use one label from: supported, weak, unsupported.
+3. If not fully supported, choose one repair action from:
+   replace_citation, retrieve_stronger_evidence, weaken_claim, remove_claim
+4. Keep the rationale short and evidence-grounded.
+
+Return strict JSON only:
+{
+  "status": "supported",
+  "repair_action": "replace_citation",
+  "rationale": "..."
+}
+'''
+
+
+DEFECT_REVIEW_PROMPT = '''
+You are reviewing an automatically generated academic survey and must emit structured defects only.
+
+Topic: [TOPIC]
+
+Outline / taxonomy:
+---
+[OUTLINE]
+---
+
+Survey draft:
+---
+[SURVEY]
+---
+
+Claim plans:
+---
+[CLAIM PLANS]
+---
+
+Citation verification summary:
+---
+[VERIFICATION]
+---
+
+Optional table/figure/reproducibility evidence:
+---
+[AUXILIARY]
+---
+
+Detect defects using these labels only:
+- unsupported_claim
+- citation_mismatch
+- missing_direction
+- insufficient_recent_work
+- taxonomy_inconsistency
+- table_hallucination
+- figure_text_inconsistency
+- redundancy
+- weak_transition
+- overclaim
+- reproducibility_missing
+- cross_section_inconsistency
+
+Severity must be one of: low, medium, high.
+repair_agent must be one of: PlannerAgent, RetrieverAgent, WriterAgent, ReviewerAgent, VerifierAgent, EditorAgent.
+
+Return strict JSON only:
+{
+  "defects": [
+    {
+      "defect_type": "unsupported_claim",
+      "severity": "high",
+      "location": "Section 2.1, Paragraph 1",
+      "description": "...",
+      "repair_agent": "RetrieverAgent",
+      "repair_action": "retrieve stronger evidence or weaken the claim"
+    }
+  ],
+  "summary": {
+    "high_severity_count": 0,
+    "medium_severity_count": 0,
+    "low_severity_count": 0
+  }
+}
+'''
+
+
+TARGETED_REPAIR_PROMPT = '''
+You are repairing one subsection of an academic survey about [TOPIC].
+
+Section: [SECTION NAME]
+Subsection: [SUBSECTION NAME]
+Description:
+---
+[DESCRIPTION]
+---
+
+Current subsection:
+---
+[SUBSECTION]
+---
+
+Claim plan:
+---
+[CLAIM PLAN]
+---
+
+Allowed papers:
+---
+[PAPER LIST]
+---
+
+Defects to repair:
+---
+[DEFECTS]
+---
+
+Requirements:
+1. Repair only the identified defects.
+2. Preserve correct content and overall structure.
+3. Use only the allowed paper titles in citations.
+4. Weaken unsupported claims when needed instead of forcing citations.
+5. Improve transitions only where defects mention weak flow.
+6. Do not add tables, bullet lists, headings, or figure markdown.
+
+Return only the repaired subsection text.
+'''
+
+
+FINAL_EDIT_PROMPT = '''
+You are performing the final editorial pass on an academic survey about [TOPIC].
+
+Outline:
+---
+[OUTLINE]
+---
+
+Survey:
+---
+[SURVEY]
+---
+
+Goals:
+1. Unify terminology.
+2. Improve transitions between adjacent subsections and sections.
+3. Preserve citations and technical meaning.
+4. Avoid redundancy and inconsistent naming.
+5. Keep the survey academic and concise.
+6. Do not add tables, bullet lists, code fences, or figure markdown.
+
+Return only the edited survey text.
+'''

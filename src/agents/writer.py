@@ -11,11 +11,14 @@ from src.model import APIModel
 from src.utils import tokenCounter
 from src.prompt import (
     SUBSECTION_WRITING_PROMPT,
+    CLAIM_BOUND_SUBSECTION_WRITING_PROMPT,
     LCE_PROMPT,
     CHECK_CITATION_PROMPT,
     CITATION_ENRICH_PROMPT,
     CITATION_REBALANCE_PROMPT,
     GLOBAL_CITATION_EXPANSION_PROMPT,
+    TARGETED_REPAIR_PROMPT,
+    FINAL_EDIT_PROMPT,
 )
 
 
@@ -161,9 +164,216 @@ class subsectionWriter():
             plans.append(chosen_ids)
         return plans, used_ids
 
-    def write(self, topic, outline, rag_num=30, subsection_len=500, refining=True, reflection=True, saving_path="./output/", illustrator_agent=None, rag_context=None):
+    def build_reference_plan_payload(self, parsed_outline, section_references_ids, title_map):
+        payload = {"sections": []}
+        for i, section_name in enumerate(parsed_outline["sections"]):
+            section_entry = {
+                "section": section_name,
+                "subsections": [],
+            }
+            subsection_titles = parsed_outline["subsections"][i] if i < len(parsed_outline["subsections"]) else []
+            subsection_descriptions = parsed_outline["subsection_descriptions"][i] if i < len(parsed_outline["subsection_descriptions"]) else []
+            for j, subsection_name in enumerate(subsection_titles):
+                ids = section_references_ids[i][j] if i < len(section_references_ids) and j < len(section_references_ids[i]) else []
+                section_entry["subsections"].append(
+                    {
+                        "subsection": subsection_name,
+                        "description": subsection_descriptions[j] if j < len(subsection_descriptions) else subsection_name,
+                        "paper_ids": ids,
+                        "paper_titles": [title_map.get(pid, "Unknown") for pid in ids],
+                    }
+                )
+            payload["sections"].append(section_entry)
+        return payload
+
+    def get_claim_plan_for_subsection(self, claim_plan_bundle, section_name, subsection_name):
+        if not claim_plan_bundle:
+            return None
+        sections = claim_plan_bundle.get("sections", [])
+        for section in sections:
+            if section.get("section") != section_name:
+                continue
+            for subsection in section.get("subsections", []):
+                if subsection.get("subsection") == subsection_name:
+                    return subsection
+        return None
+
+    def serialize_claim_plan(self, claim_plan):
+        if not claim_plan:
+            return "None"
+        try:
+            return json.dumps(claim_plan, indent=2, ensure_ascii=False)
+        except Exception:
+            return str(claim_plan)
+
+    def collect_candidate_papers(self, reference_ids, title_map, abs_map, max_abs_chars=900):
+        papers = []
+        for pid in reference_ids:
+            if pid not in title_map and pid not in abs_map:
+                continue
+            papers.append(
+                {
+                    "paper_id": pid,
+                    "title": title_map.get(pid, "Unknown"),
+                    "abstract": (abs_map.get(pid, "") or "")[:max_abs_chars],
+                }
+            )
+        return papers
+
+    def extract_paragraph_label(self, subsection_text, sentence):
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", subsection_text or "") if p.strip()]
+        for idx, paragraph in enumerate(paragraphs, 1):
+            if sentence.strip() in paragraph:
+                return idx
+        return 1
+
+    def split_claim_sentences(self, text):
+        if not text:
+            return []
+        text = re.sub(r"\s+", " ", text).strip()
+        if not text:
+            return []
+        parts = re.split(r"(?<=[.!?])\s+", text)
+        return [p.strip() for p in parts if p.strip()]
+
+    def build_citation_trace(self, parsed_outline, section_content, references_map, title_map):
+        trace = {"sections": []}
+        reverse_reference_map = {pid: num for num, pid in (references_map or {}).items()}
+        for i, section_name in enumerate(parsed_outline.get("sections", [])):
+            section_entry = {"section": section_name, "subsections": []}
+            subsection_titles = parsed_outline.get("subsections", [])[i]
+            for j, subsection_name in enumerate(subsection_titles):
+                subsection_text = section_content[i][j] if i < len(section_content) and j < len(section_content[i]) else ""
+                sentence_entries = []
+                for sentence_idx, sentence in enumerate(self.split_claim_sentences(subsection_text), 1):
+                    citations = []
+                    for match in re.finditer(r"\[([^\]]+)\]", sentence):
+                        bracket = match.group(1).strip()
+                        if not bracket or bracket == "Mechanism Diagram":
+                            continue
+                        for title in [part.strip() for part in bracket.split(";") if part.strip()]:
+                            pid = None
+                            for known_pid, known_title in title_map.items():
+                                if self._normalize_title(known_title) == self._normalize_title(title):
+                                    pid = known_pid
+                                    break
+                            citations.append(
+                                {
+                                    "title": title,
+                                    "paper_id": pid,
+                                    "reference_number": reverse_reference_map.get(pid),
+                                }
+                            )
+                    if citations:
+                        sentence_entries.append(
+                            {
+                                "sentence_index": sentence_idx,
+                                "paragraph_index": self.extract_paragraph_label(subsection_text, sentence),
+                                "claim_sentence": sentence,
+                                "citations": citations,
+                            }
+                        )
+                section_entry["subsections"].append(
+                    {
+                        "subsection": subsection_name,
+                        "traces": sentence_entries,
+                    }
+                )
+            trace["sections"].append(section_entry)
+        return trace
+
+    def apply_targeted_repairs(self, topic, parsed_outline, section_content, section_references_ids, title_map, abs_map, claim_plan_bundle=None, defect_bundle=None):
+        if not defect_bundle:
+            return section_content
+
+        defects = defect_bundle.get("defects", [])
+        if not defects:
+            return section_content
+
+        for i, section_name in enumerate(parsed_outline["sections"]):
+            subsection_titles = parsed_outline["subsections"][i]
+            subsection_descriptions = parsed_outline["subsection_descriptions"][i]
+            for j, subsection_name in enumerate(subsection_titles):
+                location_key = f"Section {section_name}, Subsection {subsection_name}"
+                local_defects = [
+                    d for d in defects
+                    if self._defect_matches_subsection(d, section_name, subsection_name, location_key)
+                ]
+                high_value_defects = [
+                    d for d in local_defects
+                    if d.get("defect_type") in {"unsupported_claim", "citation_mismatch", "redundancy", "weak_transition", "overclaim"}
+                ]
+                if not high_value_defects:
+                    continue
+
+                claim_plan = self.get_claim_plan_for_subsection(claim_plan_bundle, section_name, subsection_name)
+                paper_text = self.build_paper_text(section_references_ids[i][j], title_map, abs_map, max_papers=64)
+                prompt = self.__generate_prompt(
+                    TARGETED_REPAIR_PROMPT,
+                    paras={
+                        "TOPIC": topic,
+                        "SECTION NAME": section_name,
+                        "SUBSECTION NAME": subsection_name,
+                        "DESCRIPTION": subsection_descriptions[j] if j < len(subsection_descriptions) else subsection_name,
+                        "SUBSECTION": section_content[i][j],
+                        "CLAIM PLAN": self.serialize_claim_plan(claim_plan),
+                        "PAPER LIST": paper_text,
+                        "DEFECTS": json.dumps(high_value_defects, indent=2, ensure_ascii=False),
+                    },
+                )
+                self.input_token_usage += self.token_counter.num_tokens_from_string(prompt)
+                repaired = self.clean_model_text(self.api_model.chat(prompt, temperature=0.2), strip_tables=True)
+                self.output_token_usage += self.token_counter.num_tokens_from_string(repaired)
+                if repaired:
+                    validation_prompt = self.__generate_prompt(
+                        CHECK_CITATION_PROMPT,
+                        paras={"SUBSECTION": repaired, "TOPIC": topic, "PAPER LIST": paper_text},
+                    )
+                    validated = self.clean_model_text(self.api_model.chat(validation_prompt, temperature=0.5), strip_tables=True)
+                    if validated:
+                        section_content[i][j] = validated
+        return section_content
+
+    def _defect_matches_subsection(self, defect, section_name, subsection_name, location_key):
+        location = defect.get("location")
+        if isinstance(location, dict):
+            if location.get("section_title") == section_name and location.get("subsection_title") == subsection_name:
+                return True
+            text_parts = [str(v) for v in location.values() if isinstance(v, (str, int))]
+            location_text = " ".join(text_parts)
+        else:
+            location_text = str(location or "")
+        return subsection_name in location_text or location_key in location_text or section_name in location_text
+
+    def summarize_repair_delta(self, before_bundle, after_bundle):
+        before_summary = (before_bundle or {}).get("summary", {})
+        after_summary = (after_bundle or {}).get("summary", {})
+        return {
+            "before": before_summary,
+            "after": after_summary,
+            "high_severity_reduced": before_summary.get("high_severity_count", 0) - after_summary.get("high_severity_count", 0),
+            "medium_severity_reduced": before_summary.get("medium_severity_count", 0) - after_summary.get("medium_severity_count", 0),
+            "low_severity_reduced": before_summary.get("low_severity_count", 0) - after_summary.get("low_severity_count", 0),
+        }
+
+    def final_edit_survey(self, topic, outline, survey_text):
+        prompt = self.__generate_prompt(
+            FINAL_EDIT_PROMPT,
+            paras={
+                "TOPIC": topic,
+                "OUTLINE": outline,
+                "SURVEY": survey_text,
+            },
+        )
+        self.input_token_usage += self.token_counter.num_tokens_from_string(prompt)
+        edited = self.clean_model_text(self.api_model.chat(prompt, temperature=0.2), strip_tables=False)
+        self.output_token_usage += self.token_counter.num_tokens_from_string(edited)
+        return edited or survey_text
+
+    def write(self, topic, outline, rag_num=30, subsection_len=500, refining=True, reflection=True, saving_path="./output/", illustrator_agent=None, rag_context=None, orchestration_bundle=None):
         parsed_outline = self.parse_outline(outline=outline)
         section_content = [[] for _ in range(len(parsed_outline['sections']))]
+        extra_outputs = {}
 
         print(f"[*] Writing survey body for {len(parsed_outline['sections'])} sections...")
 
@@ -195,6 +405,26 @@ class subsectionWriter():
         total_references_infos = self.db.get_paper_info_from_ids(list(set(total_ids)))
         temp_title_dic = {p['id']: p['title'] for p in total_references_infos}
         temp_abs_dic = {p['id']: p['abs'] for p in total_references_infos}
+        extra_outputs["reference_plan"] = self.build_reference_plan_payload(
+            parsed_outline,
+            section_references_ids,
+            temp_title_dic,
+        )
+
+        claim_plan_bundle = None
+        if orchestration_bundle and orchestration_bundle.get("orchestrator"):
+            claim_plan_bundle = orchestration_bundle["orchestrator"].build_claim_plan_from_reference_plan(
+                topic,
+                parsed_outline,
+                section_references_ids,
+                temp_title_dic,
+                temp_abs_dic,
+            )
+            orchestration_bundle["claim_plan_bundle"] = claim_plan_bundle
+            if orchestration_bundle.get("research_map_bundle"):
+                orchestration_bundle["research_map_bundle"]["claim_plan_bundle"] = claim_plan_bundle
+        if claim_plan_bundle:
+            extra_outputs["claim_plan_bundle"] = claim_plan_bundle
 
         for i in range(len(parsed_outline['sections'])):
             for references_ids in section_references_ids[i]:
@@ -223,6 +453,7 @@ class subsectionWriter():
                     subsection_len,
                     section_citation_targets[i],
                     section_unique_paper_targets[i],
+                    claim_plan_bundle,
                 ),
             )
             thread_l.append(thread)
@@ -234,6 +465,23 @@ class subsectionWriter():
         section_content = self.strip_uncontrolled_tables_from_sections(section_content)
         raw_survey = self.generate_document(parsed_outline, section_content)
         raw_survey_with_references, raw_references = self.process_references(raw_survey)
+        extra_outputs["parsed_outline"] = parsed_outline
+        pre_repair_defect_bundle = None
+        if orchestration_bundle and orchestration_bundle.get("orchestrator"):
+            post_bundle = orchestration_bundle["orchestrator"].postprocess(
+                topic,
+                parsed_outline,
+                section_content,
+                section_references_ids,
+                temp_title_dic,
+                temp_abs_dic,
+                references=raw_references,
+                orchestration_bundle=orchestration_bundle,
+            )
+            extra_outputs.update({k: v for k, v in post_bundle.items() if v is not None})
+            if post_bundle.get("defect_bundle"):
+                orchestration_bundle["defect_bundle"] = post_bundle["defect_bundle"]
+                pre_repair_defect_bundle = post_bundle["defect_bundle"]
         self.write_runtime_checkpoint(
             topic,
             saving_path,
@@ -314,8 +562,51 @@ class subsectionWriter():
                     final_section_content,
                     saving_path,
                 )
+            if orchestration_bundle and orchestration_bundle.get("enable_targeted_repair"):
+                print("[*] Running defect-driven targeted repair...")
+                defect_bundle = orchestration_bundle.get("defect_bundle") or {}
+                final_section_content = self.apply_targeted_repairs(
+                    topic,
+                    parsed_outline,
+                    final_section_content,
+                    section_references_ids,
+                    temp_title_dic,
+                    temp_abs_dic,
+                    claim_plan_bundle=claim_plan_bundle,
+                    defect_bundle=defect_bundle,
+                )
             refined_survey = self.generate_document(parsed_outline, final_section_content)
+
+            if orchestration_bundle and orchestration_bundle.get("final_editor"):
+                refined_survey = self.final_edit_survey(
+                    topic,
+                    outline,
+                    refined_survey,
+                )
             refined_survey_with_references, refined_references = self.process_references(refined_survey)
+            if orchestration_bundle and orchestration_bundle.get("orchestrator"):
+                refined_post_bundle = orchestration_bundle["orchestrator"].postprocess(
+                    topic,
+                    parsed_outline,
+                    final_section_content,
+                    section_references_ids,
+                    temp_title_dic,
+                    temp_abs_dic,
+                    references=refined_references,
+                    orchestration_bundle=orchestration_bundle,
+                )
+                extra_outputs.update({k: v for k, v in refined_post_bundle.items() if v is not None})
+                if pre_repair_defect_bundle and refined_post_bundle.get("defect_bundle"):
+                    extra_outputs["repair_delta"] = self.summarize_repair_delta(
+                        pre_repair_defect_bundle,
+                        refined_post_bundle.get("defect_bundle"),
+                    )
+            extra_outputs["citation_trace"] = self.build_citation_trace(
+                parsed_outline,
+                final_section_content,
+                refined_references,
+                temp_title_dic,
+            )
             self.write_runtime_checkpoint(
                 topic,
                 saving_path,
@@ -330,8 +621,15 @@ class subsectionWriter():
                 refined_survey + '\n',
                 refined_survey_with_references + '\n',
                 refined_references,
+                extra_outputs,
             )
-        return raw_survey + '\n', raw_survey_with_references + '\n', raw_references
+        extra_outputs["citation_trace"] = self.build_citation_trace(
+            parsed_outline,
+            section_content,
+            raw_references,
+            temp_title_dic,
+        )
+        return raw_survey + '\n', raw_survey_with_references + '\n', raw_references, raw_survey + '\n', raw_survey_with_references + '\n', raw_references, extra_outputs
 
     def strip_uncontrolled_tables_from_sections(self, section_content):
         cleaned = []
@@ -608,7 +906,7 @@ or
             return 0
         return min(available_papers, max(12, min(citation_target + 8, math.ceil(available_papers * 0.72))))
 
-    def write_subsection_with_reflection(self, paper_texts_l, topic, outline, section, subsections, subdescriptions, res_l, idx, rag_num=20, subsection_len=1000, citation_targets=None, unique_paper_targets=None):
+    def write_subsection_with_reflection(self, paper_texts_l, topic, outline, section, subsections, subdescriptions, res_l, idx, rag_num=20, subsection_len=1000, citation_targets=None, unique_paper_targets=None, claim_plan_bundle=None):
         prompts = []
         for j in range(len(subsections)):
             subsection = subsections[j]
@@ -619,20 +917,38 @@ or
                 citation_target = citation_targets[j]
             if unique_paper_targets and j < len(unique_paper_targets):
                 unique_paper_target = unique_paper_targets[j]
-            prompt = self.__generate_prompt(
-                SUBSECTION_WRITING_PROMPT,
-                paras={
-                    'OVERALL OUTLINE': outline,
-                    'SUBSECTION NAME': subsection,
-                    'DESCRIPTION': description,
-                    'TOPIC': topic,
-                    'PAPER LIST': paper_texts_l[j],
-                    'SECTION NAME': section,
-                    'WORD NUM': str(subsection_len),
-                    'CITATION NUM': str(citation_target),
-                    'UNIQUE PAPER NUM': str(unique_paper_target),
-                },
-            )
+            claim_plan = self.get_claim_plan_for_subsection(claim_plan_bundle, section, subsection)
+            if claim_plan:
+                prompt = self.__generate_prompt(
+                    CLAIM_BOUND_SUBSECTION_WRITING_PROMPT,
+                    paras={
+                        'OVERALL OUTLINE': outline,
+                        'SUBSECTION NAME': subsection,
+                        'DESCRIPTION': description,
+                        'TOPIC': topic,
+                        'PAPER LIST': paper_texts_l[j],
+                        'SECTION NAME': section,
+                        'WORD NUM': str(subsection_len),
+                        'CITATION NUM': str(citation_target),
+                        'UNIQUE PAPER NUM': str(unique_paper_target),
+                        'CLAIM PLAN': self.serialize_claim_plan(claim_plan),
+                    },
+                )
+            else:
+                prompt = self.__generate_prompt(
+                    SUBSECTION_WRITING_PROMPT,
+                    paras={
+                        'OVERALL OUTLINE': outline,
+                        'SUBSECTION NAME': subsection,
+                        'DESCRIPTION': description,
+                        'TOPIC': topic,
+                        'PAPER LIST': paper_texts_l[j],
+                        'SECTION NAME': section,
+                        'WORD NUM': str(subsection_len),
+                        'CITATION NUM': str(citation_target),
+                        'UNIQUE PAPER NUM': str(unique_paper_target),
+                    },
+                )
             prompts.append(prompt)
 
         self.input_token_usage += self.token_counter.num_tokens_from_list_string(prompts)
