@@ -150,12 +150,24 @@ def resolve_topic(args):
     return args.topic.strip()
 
 
-def main(args):
-    topic = resolve_topic(args)
+def resolve_topics(args):
+    if args.topic_txt:
+        with open(args.topic_txt, 'r', encoding='utf-8') as f:
+            lines = [line.strip() for line in f.readlines()]
+        topics = [line for line in lines if line]
+        return topics
+    topic = args.topic.strip()
+    return [topic] if topic else []
+
+
+def slugify_topic(topic, max_len=96):
+    slug = re.sub(r'[^A-Za-z0-9]+', '_', topic).strip('_').lower()
+    return slug[:max_len] or "topic"
+
+
+def run_single_topic(args, db, topic, saving_path):
     if not topic:
         raise ValueError("A topic is required. Please provide --topic or --topic_txt.")
-
-    db = database(db_path=args.db_path, embedding_model=args.embedding_model)
 
     rag_planner = TopicRAGPlanner(
         model=args.model,
@@ -169,8 +181,8 @@ def main(args):
     )
     rag_context = rag_planner.build(topic)
 
-    if not os.path.exists(args.saving_path):
-        os.makedirs(args.saving_path)
+    if not os.path.exists(saving_path):
+        os.makedirs(saving_path)
 
     orchestrator = AgentOrchestrator(
         model=args.model,
@@ -201,7 +213,7 @@ def main(args):
         topic=topic,
         outline_text=outline_with_description,
         rag_context=rag_context,
-        saving_path=args.saving_path,
+        saving_path=saving_path,
     )
     orchestration_bundle["orchestrator"] = orchestrator
 
@@ -215,7 +227,7 @@ def main(args):
         args.api_key,
         args.api_url,
         refinement=True,
-        saving_path=args.saving_path,
+        saving_path=saving_path,
         image_api_key=args.image_api_key,
         image_model=args.image_model,
         image_api_url=args.image_api_url,
@@ -226,11 +238,11 @@ def main(args):
 
     refined_survey_with_references = clean_generated_survey(refined_survey_with_references)
 
-    md_filename = f'{args.saving_path}/{topic}.md'
+    md_filename = f'{saving_path}/{topic}.md'
     with open(md_filename, 'w', encoding='utf-8') as f:
         f.write(refined_survey_with_references)
 
-    json_filename = f'{args.saving_path}/{topic}.json'
+    json_filename = f'{saving_path}/{topic}.json'
     save_dic = {
         'survey': refined_survey_with_references,
         'reference': refined_references,
@@ -243,18 +255,55 @@ def main(args):
     with open(json_filename, 'w', encoding='utf-8') as f:
         json.dump(save_dic, f, indent=4, ensure_ascii=False)
 
-    rag_filename = f'{args.saving_path}/rag_plan.json'
+    rag_filename = f'{saving_path}/rag_plan.json'
     with open(rag_filename, 'w', encoding='utf-8') as f:
         json.dump(rag_context.to_dict(), f, indent=4, ensure_ascii=False)
 
     if extra_outputs:
-        orchestrator.save_outputs(extra_outputs, args.saving_path)
+        orchestrator.save_outputs(extra_outputs, saving_path)
 
     print(f"[*] Done! Files saved to {md_filename}, {json_filename}, and {rag_filename}")
 
     print("[*] Converting Survey to LaTeX format...")
     latex_converter = MD2LatexConverter(md_filename)
     latex_converter.convert()
+
+
+def main(args):
+    topics = resolve_topics(args)
+    if not topics:
+        raise ValueError("A topic is required. Please provide --topic or --topic_txt.")
+
+    db = database(db_path=args.db_path, embedding_model=args.embedding_model)
+
+    multi_topic = len(topics) > 1
+    manifest = []
+    seen = {}
+    for idx, topic in enumerate(topics, 1):
+        if multi_topic:
+            slug = slugify_topic(topic)
+            count = seen.get(slug, 0) + 1
+            seen[slug] = count
+            if count > 1:
+                slug = f"{slug}_{count}"
+            saving_path = os.path.join(args.saving_path, f"{idx:02d}_{slug}")
+        else:
+            saving_path = args.saving_path
+
+        run_single_topic(args, db, topic, saving_path)
+        manifest.append(
+            {
+                "index": idx,
+                "topic": topic,
+                "saving_path": saving_path,
+            }
+        )
+
+    if multi_topic:
+        manifest_path = os.path.join(args.saving_path, "topic_manifest.json")
+        os.makedirs(args.saving_path, exist_ok=True)
+        with open(manifest_path, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2, ensure_ascii=False)
 
 
 if __name__ == '__main__':

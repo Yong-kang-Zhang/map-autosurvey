@@ -7,7 +7,11 @@ import time
 import requests
 import random
 import json
-from langchain.document_loaders import PyPDFLoader
+
+try:
+    from langchain.document_loaders import PyPDFLoader
+except Exception:
+    from langchain_community.document_loaders import PyPDFLoader
 
 class tokenCounter():
 
